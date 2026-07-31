@@ -17,10 +17,17 @@ import '../widgets/pf_snackbar.dart';
 
 /// Screen 04 — the page organizer.
 ///
-/// A 3-up grid of page tiles with multi-select, a drag handle for reordering and
-/// a docked action bar. Every action here is non-destructive to the file on disk:
-/// they edit the project, and the header's Done just closes the sheet. The file
-/// only changes when the document is exported.
+/// A 3-up grid of page tiles with two modes:
+///
+///  - **Browse** (default): the grid scrolls freely and a tap selects pages for
+///    the action bar (rotate, duplicate, extract, insert, delete).
+///  - **Rearrange**: toggled on with the header button. Scrolling is replaced by
+///    per-page drag-to-reorder — one page moves at a time, never a whole row.
+///
+/// The two are kept separate on purpose: making every tile draggable in browse
+/// mode is what made an ordinary scroll grab a page instead. Every action here is
+/// non-destructive to the file on disk; it only changes when the document is
+/// exported.
 class PageOrganizerScreen extends ConsumerStatefulWidget {
   const PageOrganizerScreen({super.key, required this.documentId});
 
@@ -33,6 +40,7 @@ class PageOrganizerScreen extends ConsumerStatefulWidget {
 
 class _PageOrganizerScreenState extends ConsumerState<PageOrganizerScreen> {
   final _selected = <String>{};
+  bool _rearranging = false;
 
   @override
   void initState() {
@@ -88,6 +96,13 @@ class _PageOrganizerScreenState extends ConsumerState<PageOrganizerScreen> {
             _Header(
               selectedCount: _selected.length,
               pageCount: state.pageCount,
+              rearranging: _rearranging,
+              onToggleRearrange: () => setState(() {
+                _rearranging = !_rearranging;
+                // Selection is a browse-mode idea; clear it entering reorder so
+                // the two modes never show conflicting affordances.
+                if (_rearranging) _selected.clear();
+              }),
               onCancel: () {
                 if (hasSelection) {
                   setState(_selected.clear);
@@ -98,9 +113,10 @@ class _PageOrganizerScreenState extends ConsumerState<PageOrganizerScreen> {
               onDone: () => Navigator.of(context).maybePop(),
             ),
             Expanded(
-              child: ReorderableGridOfPages(
+              child: _PageGrid(
                 state: state,
                 documentId: widget.documentId,
+                rearranging: _rearranging,
                 selected: _selected,
                 onToggle: (pageId) => setState(() {
                   if (!_selected.remove(pageId)) _selected.add(pageId);
@@ -112,14 +128,17 @@ class _PageOrganizerScreenState extends ConsumerState<PageOrganizerScreen> {
                 },
               ),
             ),
-            _ActionBar(
-              enabled: hasSelection,
-              onRotate: _rotate,
-              onDuplicate: _duplicate,
-              onExtract: _extract,
-              onDelete: _delete,
-              onInsertBlank: _insertBlank,
-            ),
+            if (_rearranging)
+              const _RearrangeHint()
+            else
+              _ActionBar(
+                enabled: hasSelection,
+                onRotate: _rotate,
+                onDuplicate: _duplicate,
+                onExtract: _extract,
+                onDelete: _delete,
+                onInsertBlank: _insertBlank,
+              ),
           ],
         ),
       ),
@@ -224,140 +243,257 @@ class _Header extends StatelessWidget {
   const _Header({
     required this.selectedCount,
     required this.pageCount,
+    required this.rearranging,
+    required this.onToggleRearrange,
     required this.onCancel,
     required this.onDone,
   });
 
   final int selectedCount;
   final int pageCount;
+  final bool rearranging;
+  final VoidCallback onToggleRearrange;
   final VoidCallback onCancel;
   final VoidCallback onDone;
 
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+    padding: const EdgeInsets.fromLTRB(14, 10, 14, 4),
     child: Row(
       children: [
         PfButton.ghost(label: 'Cancel', onPressed: onCancel),
         Expanded(
           child: Text(
-            selectedCount == 0
-                ? '$pageCount ${selectedCount == 1 ? 'page' : 'pages'}'
+            rearranging
+                ? 'Rearrange'
+                : selectedCount == 0
+                ? '$pageCount ${pageCount == 1 ? 'page' : 'pages'}'
                 : '$selectedCount selected',
             textAlign: TextAlign.center,
             style: PdflowType.label.copyWith(fontSize: 14),
           ),
         ),
-        PfButton.ghost(label: 'Done', onPressed: onDone),
+        // The reorder toggle lives where a browse-mode Done would; in rearrange
+        // mode the same button reads "Done" and drops back to browsing.
+        _RearrangeToggle(active: rearranging, onTap: onToggleRearrange),
+        if (!rearranging) ...[
+          const SizedBox(width: Nocturne.space2),
+          PfButton.ghost(label: 'Done', onPressed: onDone),
+        ],
       ],
     ),
   );
 }
 
-/// The page grid, reorderable by long-press drag.
-class ReorderableGridOfPages extends ConsumerWidget {
-  const ReorderableGridOfPages({
-    super.key,
-    required this.state,
-    required this.documentId,
-    required this.selected,
-    required this.onToggle,
-    required this.onReorder,
-  });
+/// The browse/rearrange switch. An outlined pill that fills with the accent wash
+/// while reordering is live, so the mode is always legible.
+class _RearrangeToggle extends StatelessWidget {
+  const _RearrangeToggle({required this.active, required this.onTap});
 
-  final EditorState state;
-  final String documentId;
-  final Set<String> selected;
-  final ValueChanged<String> onToggle;
-  final void Function(int from, int to) onReorder;
+  final bool active;
+  final VoidCallback onTap;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) => ReorderableListView.builder(
-    // A reorderable *grid* is not in the framework, so the list is wrapped into
-    // rows of three: drag still works, and the tiles read as a grid.
-    padding: const EdgeInsets.fromLTRB(14, 6, 14, 14),
-    buildDefaultDragHandles: false,
-    itemCount: _rowCount,
-    onReorderItem: _onRowReorder,
-    itemBuilder: (context, rowIndex) => _Row(
-      key: ValueKey('row-${_rowKey(rowIndex)}'),
-      rowIndex: rowIndex,
-      state: state,
-      documentId: documentId,
-      selected: selected,
-      onToggle: onToggle,
-      onReorder: onReorder,
-    ),
-  );
-
-  int get _rowCount => (state.pageCount / 3).ceil();
-
-  /// Row identity is the id of its first page, so rows stay stable across edits.
-  String _rowKey(int rowIndex) {
-    final index = rowIndex * 3;
-    return index < state.pageCount ? state.project.pages[index].id : 'row$rowIndex';
-  }
-
-  /// Moving a row of three moves its first page and lets the rest follow.
-  ///
-  /// `onReorderItem` already accounts for the removed item, so no index
-  /// correction is needed here.
-  void _onRowReorder(int oldRowIndex, int newRowIndex) {
-    onReorder(
-      oldRowIndex * 3,
-      (newRowIndex * 3).clamp(0, state.pageCount - 1),
+  Widget build(BuildContext context) {
+    final color = active ? Nocturne.accent : Nocturne.textSecondary;
+    return Semantics(
+      button: true,
+      toggled: active,
+      label: active ? 'Finish rearranging' : 'Rearrange pages',
+      child: Material(
+        color: active ? Nocturne.accentWash : Colors.transparent,
+        borderRadius: Nocturne.borderMd,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: Nocturne.borderMd,
+          highlightColor: Nocturne.accentWash,
+          splashColor: Nocturne.accentWash,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              borderRadius: Nocturne.borderMd,
+              border: Border.all(
+                color: active ? Nocturne.accent : Nocturne.divider,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.swap_vert, size: 16, color: color),
+                const SizedBox(width: 5),
+                Text(
+                  active ? 'Done' : 'Reorder',
+                  style: PdflowType.label.copyWith(fontSize: 12, color: color),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
 
-class _Row extends StatelessWidget {
-  const _Row({
-    super.key,
-    required this.rowIndex,
+/// The page grid. In browse mode a plain scrolling grid whose tiles select; in
+/// rearrange mode the same tiles become draggable reorder targets.
+class _PageGrid extends ConsumerWidget {
+  const _PageGrid({
     required this.state,
     required this.documentId,
+    required this.rearranging,
     required this.selected,
     required this.onToggle,
     required this.onReorder,
   });
 
-  final int rowIndex;
   final EditorState state;
   final String documentId;
+  final bool rearranging;
   final Set<String> selected;
   final ValueChanged<String> onToggle;
   final void Function(int from, int to) onReorder;
 
   @override
-  Widget build(BuildContext context) {
-    final start = rowIndex * 3;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 9),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          for (var column = 0; column < 3; column++) ...[
-            if (column > 0) const SizedBox(width: 9),
-            Expanded(
-              child: start + column < state.pageCount
-                  ? ReorderableDragStartListener(
-                      index: rowIndex,
-                      child: _PageTile(
-                        index: start + column,
-                        page: state.project.pages[start + column],
-                        documentId: documentId,
-                        selected: selected.contains(
-                          state.project.pages[start + column].id,
-                        ),
-                        onTap: () =>
-                            onToggle(state.project.pages[start + column].id),
-                      ),
-                    )
-                  // Keeps the last row's tiles the same width as every other.
-                  : const SizedBox.shrink(),
-            ),
-          ],
-        ],
+  Widget build(BuildContext context, WidgetRef ref) {
+    final pages = state.project.pages;
+    return GridView.builder(
+      padding: const EdgeInsets.fromLTRB(14, 6, 14, 14),
+      // Keys tiles to page ids so a reorder animates the moved tile, not every
+      // tile after it.
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 3,
+        crossAxisSpacing: 9,
+        mainAxisSpacing: 9,
+        childAspectRatio: 0.72,
+      ),
+      itemCount: pages.length,
+      itemBuilder: (context, index) {
+        final page = pages[index];
+        final tile = _PageTile(
+          key: ValueKey('tile-${page.id}'),
+          index: index,
+          page: page,
+          documentId: documentId,
+          selected: selected.contains(page.id),
+          rearranging: rearranging,
+          onTap: rearranging ? null : () => onToggle(page.id),
+        );
+
+        if (!rearranging) return tile;
+
+        // Rearrange mode: each tile is both a drag source (long-press to lift a
+        // single page) and a drop target (release over another tile to move
+        // there). One page moves — never a row of three.
+        return DragTarget<int>(
+          onWillAcceptWithDetails: (details) => details.data != index,
+          onAcceptWithDetails: (details) => onReorder(details.data, index),
+          builder: (context, candidate, rejected) {
+            final highlighted = candidate.isNotEmpty;
+            return DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: const BorderRadius.all(Radius.circular(8)),
+                border: Border.all(
+                  color: highlighted ? Nocturne.accent : Colors.transparent,
+                  width: 2,
+                ),
+              ),
+              child: LongPressDraggable<int>(
+                data: index,
+                feedback: _DragFeedback(
+                  page: page,
+                  documentId: documentId,
+                ),
+                childWhenDragging: Opacity(opacity: 0.3, child: tile),
+                child: tile,
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+/// A hint that replaces the action bar while reordering, so the docked strip
+/// never looks empty or disabled.
+class _RearrangeHint extends StatelessWidget {
+  const _RearrangeHint();
+
+  @override
+  Widget build(BuildContext context) => Container(
+    width: double.infinity,
+    decoration: const BoxDecoration(
+      color: Nocturne.surfaceRaised,
+      boxShadow: Nocturne.shadowMdUp,
+    ),
+    padding: const EdgeInsets.fromLTRB(16, 14, 16, 22),
+    child: Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        const Icon(
+          Icons.touch_app_outlined,
+          size: 16,
+          color: Nocturne.textSecondary,
+        ),
+        const SizedBox(width: 8),
+        Text(
+          'Hold a page, then drag it to reorder',
+          style: PdflowType.caption.copyWith(
+            fontSize: 11,
+            color: Nocturne.textSecondary,
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+/// The tile shown under the finger while dragging: a compact copy of the page
+/// thumbnail lifted onto the `lg` elevation.
+class _DragFeedback extends ConsumerWidget {
+  const _DragFeedback({required this.page, required this.documentId});
+
+  final PageEdit page;
+  final String documentId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final thumbnail = page.isBlank
+        ? null
+        : ref
+              .watch(
+                pageThumbnailProvider((
+                  documentId: documentId,
+                  pageNumber: page.sourceIndex + 1,
+                )),
+              )
+              .value;
+    return Material(
+      color: Colors.transparent,
+      child: Opacity(
+        opacity: 0.9,
+        child: Container(
+          width: 92,
+          height: 128,
+          decoration: BoxDecoration(
+            color: Nocturne.surfaceRaised,
+            borderRadius: const BorderRadius.all(Radius.circular(6)),
+            border: Border.all(color: Nocturne.accent, width: 2),
+            boxShadow: Nocturne.shadowLg,
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: thumbnail != null
+              ? RotatedBox(
+                  quarterTurns: page.quarterTurns,
+                  child: Image.file(thumbnail, fit: BoxFit.contain),
+                )
+              : const Center(
+                  child: Padding(
+                    padding: EdgeInsets.all(8),
+                    child: PfPageLines(),
+                  ),
+                ),
+        ),
       ),
     );
   }
@@ -365,10 +501,12 @@ class _Row extends StatelessWidget {
 
 class _PageTile extends ConsumerWidget {
   const _PageTile({
+    super.key,
     required this.index,
     required this.page,
     required this.documentId,
     required this.selected,
+    required this.rearranging,
     required this.onTap,
   });
 
@@ -376,7 +514,8 @@ class _PageTile extends ConsumerWidget {
   final PageEdit page;
   final String documentId;
   final bool selected;
-  final VoidCallback onTap;
+  final bool rearranging;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -397,81 +536,82 @@ class _PageTile extends ConsumerWidget {
       label: 'Page ${index + 1}',
       child: GestureDetector(
         onTap: onTap,
-        child: AspectRatio(
-          aspectRatio: 0.72,
-          child: Container(
-            decoration: BoxDecoration(
-              color: Nocturne.surfaceRaised,
-              borderRadius: const BorderRadius.all(Radius.circular(6)),
-              border: Border.all(
-                color: selected ? Nocturne.accent : Nocturne.divider,
-                width: selected ? 2 : 1,
-              ),
+        child: Container(
+          decoration: BoxDecoration(
+            color: Nocturne.surfaceRaised,
+            borderRadius: const BorderRadius.all(Radius.circular(6)),
+            border: Border.all(
+              color: selected ? Nocturne.accent : Nocturne.divider,
+              width: selected ? 2 : 1,
             ),
-            child: ClipRRect(
-              borderRadius: const BorderRadius.all(Radius.circular(5)),
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  if (thumbnail != null)
-                    // Quarter turns come from the project, so a rotated page
-                    // looks rotated here before anything is written to disk.
-                    RotatedBox(
-                      quarterTurns: page.quarterTurns,
-                      child: Image.file(
-                        thumbnail,
-                        fit: BoxFit.contain,
-                        gaplessPlayback: true,
-                        errorBuilder: (_, _, _) => const SizedBox.shrink(),
-                      ),
-                    )
-                  else if (page.isBlank)
-                    const SizedBox.shrink()
-                  else
-                    const Padding(
-                      padding: EdgeInsets.all(8),
-                      child: PfPageLines(),
+          ),
+          child: ClipRRect(
+            borderRadius: const BorderRadius.all(Radius.circular(5)),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (thumbnail != null)
+                  // Quarter turns come from the project, so a rotated page
+                  // looks rotated here before anything is written to disk.
+                  RotatedBox(
+                    quarterTurns: page.quarterTurns,
+                    child: Image.file(
+                      thumbnail,
+                      fit: BoxFit.contain,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, _, _) => const SizedBox.shrink(),
                     ),
-                  if (page.hasAnnotations)
-                    Positioned(
-                      left: 6,
-                      right: 6,
-                      bottom: 16,
-                      child: Container(
-                        height: 2,
-                        decoration: BoxDecoration(
-                          color: Nocturne.accent,
-                          borderRadius: BorderRadius.circular(1),
-                        ),
+                  )
+                else if (page.isBlank)
+                  const SizedBox.shrink()
+                else
+                  const Padding(
+                    padding: EdgeInsets.all(8),
+                    child: PfPageLines(),
+                  ),
+                if (page.hasAnnotations)
+                  Positioned(
+                    left: 6,
+                    right: 6,
+                    bottom: 16,
+                    child: Container(
+                      height: 2,
+                      decoration: BoxDecoration(
+                        color: Nocturne.accent,
+                        borderRadius: BorderRadius.circular(1),
                       ),
                     ),
+                  ),
+                // Browse mode shows the selection check; rearrange mode shows a
+                // grip so the tile reads as draggable.
+                if (rearranging)
+                  const Positioned(
+                    top: 5,
+                    right: 5,
+                    child: Icon(
+                      Icons.drag_indicator,
+                      size: 15,
+                      color: Nocturne.accent,
+                    ),
+                  )
+                else
                   Positioned(
                     top: 6,
                     left: 6,
                     child: _Check(selected: selected),
                   ),
-                  const Positioned(
-                    top: 5,
-                    right: 3,
-                    child: Icon(
-                      Icons.drag_indicator,
-                      size: 13,
-                      color: Color(0x59e9e9ed), // 35%
+                Positioned(
+                  left: 6,
+                  bottom: 4,
+                  child: Text(
+                    '${index + 1}',
+                    style: PdflowType.caption.copyWith(
+                      fontSize: 10,
+                      color: Nocturne.textDisabled,
                     ),
                   ),
-                  Positioned(
-                    left: 6,
-                    bottom: 4,
-                    child: Text(
-                      '${index + 1}',
-                      style: PdflowType.caption.copyWith(
-                        fontSize: 10,
-                        color: Nocturne.textDisabled,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),

@@ -1,22 +1,36 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import '../../core/exceptions.dart';
+import '../../models/annotation.dart';
 import '../../models/editor_mode.dart';
 import '../../models/export_options.dart';
+import '../../models/geometry.dart';
+import '../../models/signature_asset.dart';
 import '../../state/editor_controller.dart';
+import '../../state/editor_state.dart';
 import '../../state/library_controller.dart';
 import '../../state/providers.dart';
 import '../../state/settings_controller.dart';
 import '../theme/nocturne.dart';
 import '../theme/pdflow_theme.dart';
 import '../widgets/pf_button.dart';
+import '../widgets/pf_dialog.dart';
 import '../widgets/pf_skeleton.dart';
 import '../widgets/pf_snackbar.dart';
 import '../widgets/pf_toolbar.dart';
+import 'annotation_canvas.dart';
 import 'annotation_tray.dart';
 import 'page_organizer_screen.dart';
+
+/// The signature library, re-read after a new signature is captured so the
+/// stamp tool can find it. Kept here because only the viewer needs it live.
+final signatureAssetsProvider = FutureProvider<List<SignatureAsset>>(
+  (ref) => ref.watch(signatureRepositoryProvider).all(),
+);
 
 /// Screen 02 — the PDF viewer.
 ///
@@ -80,6 +94,9 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen> {
     final async = ref.watch(editorControllerProvider);
     final state = ref.watch(editorStateProvider);
     final readingTint = ref.watch(settingsControllerProvider).readingTint;
+    // Watched so the stamp tool has the library loaded; the value is read back
+    // in the resolver and active-signature helpers.
+    ref.watch(signatureAssetsProvider);
 
     return Scaffold(
       body: switch (async) {
@@ -92,6 +109,17 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen> {
                 path: state.pdfPath,
                 controller: _pdfController,
                 readingTint: readingTint,
+                editorState: state,
+                editorController: ref.read(editorControllerProvider.notifier),
+                resolveFile: (annotation) => _resolveFile(annotation),
+                activeSignature: _activeSignature(),
+                onEditText: (initial) => PfPromptDialog.show(
+                  context,
+                  title: 'Add text',
+                  initialValue: initial,
+                  confirmLabel: 'Add',
+                ),
+                onNeedSignature: _addAndPlaceSignature,
                 onReady: (pageCount) {
                   _pageCount = pageCount;
                   if (mounted) setState(() {});
@@ -188,6 +216,174 @@ class _ViewerScreenState extends ConsumerState<ViewerScreen> {
       if (context.mounted) showPfError(context, error);
     }
   }
+
+  List<SignatureAsset> get _signatures =>
+      ref.read(signatureAssetsProvider).value ?? const [];
+
+  /// The signature the stamp tool uses: the one the editor marked active,
+  /// otherwise the library's first, or null when the library is empty.
+  SignatureAsset? _activeSignature() {
+    final signatures = _signatures;
+    if (signatures.isEmpty) return null;
+    final activeId = ref.read(editorStateProvider)?.activeSignatureId;
+    for (final asset in signatures) {
+      if (asset.id == activeId) return asset;
+    }
+    return signatures.first;
+  }
+
+  /// Locates the file behind a signature or image annotation so the canvas can
+  /// paint it.
+  File? _resolveFile(Annotation annotation) {
+    final storage = ref.read(fileStorageProvider);
+    switch (annotation) {
+      case SignatureAnnotation(:final assetId):
+        for (final asset in _signatures) {
+          if (asset.id == assetId) return storage.signatureFile(asset.fileName);
+        }
+        return null;
+      case ImageAnnotation(:final fileName):
+        return storage.signatureFile(fileName);
+      default:
+        return null;
+    }
+  }
+
+  /// Captures a signature when none exists yet, then stamps it where the user
+  /// tapped. Offers gallery/file/camera sources through a small sheet.
+  Future<void> _addAndPlaceSignature(NormPoint at, int pageIndex) async {
+    final source = await _pickSignatureSource();
+    if (source == null || !mounted) return;
+
+    final service = ref.read(signatureServiceProvider);
+    try {
+      final preview = switch (source) {
+        _SignatureSource.camera => await service.captureFromCamera(),
+        _SignatureSource.gallery => await service.pickFromGallery(),
+        _SignatureSource.file => await service.pickImageFile(),
+      };
+      if (preview == null) return;
+      final asset = await service.save(preview, label: 'Signature');
+      ref.invalidate(signatureAssetsProvider);
+      final controller = ref.read(editorControllerProvider.notifier);
+      controller.setActiveSignature(asset.id);
+      controller.placeSignature(asset: asset, at: at, pageIndex: pageIndex);
+    } on Object catch (error) {
+      if (mounted) showPfError(context, error);
+    }
+  }
+
+  Future<_SignatureSource?> _pickSignatureSource() => showModalBottomSheet<_SignatureSource>(
+    context: context,
+    backgroundColor: Colors.transparent,
+    barrierColor: const Color(0x8c161826),
+    builder: (sheetContext) => _SignatureSourceSheet(
+      onPick: (source) => Navigator.of(sheetContext).pop(source),
+    ),
+  );
+}
+
+enum _SignatureSource { camera, gallery, file }
+
+/// The three ways to bring in a signature the first time the stamp tool is used.
+class _SignatureSourceSheet extends StatelessWidget {
+  const _SignatureSourceSheet({required this.onPick});
+
+  final ValueChanged<_SignatureSource> onPick;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    decoration: const BoxDecoration(
+      color: Nocturne.surfaceRaised,
+      borderRadius: BorderRadius.vertical(top: Nocturne.radiusLg),
+      boxShadow: Nocturne.shadowLgUp,
+    ),
+    padding: const EdgeInsets.fromLTRB(
+      Nocturne.space6,
+      12,
+      Nocturne.space6,
+      Nocturne.space8,
+    ),
+    child: SafeArea(
+      top: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Center(
+            child: Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color: const Color(0x33e9e9ed),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ),
+          const SizedBox(height: Nocturne.space6),
+          Text('Add a signature', style: PdflowType.title),
+          const SizedBox(height: Nocturne.space2),
+          Text(
+            'Bring in a signature once, then reuse it across documents.',
+            style: PdflowType.body.copyWith(
+              fontSize: 13,
+              color: Nocturne.textSecondary,
+            ),
+          ),
+          const SizedBox(height: Nocturne.space6),
+          _SourceRow(
+            icon: Icons.photo_camera_outlined,
+            label: 'Photograph one on paper',
+            onTap: () => onPick(_SignatureSource.camera),
+          ),
+          _SourceRow(
+            icon: Icons.photo_library_outlined,
+            label: 'Pick from photos',
+            onTap: () => onPick(_SignatureSource.gallery),
+          ),
+          _SourceRow(
+            icon: Icons.insert_drive_file_outlined,
+            label: 'Choose an image file',
+            onTap: () => onPick(_SignatureSource.file),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _SourceRow extends StatelessWidget {
+  const _SourceRow({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Colors.transparent,
+    borderRadius: Nocturne.borderMd,
+    child: InkWell(
+      onTap: onTap,
+      borderRadius: Nocturne.borderMd,
+      highlightColor: Nocturne.accentWash,
+      splashColor: Nocturne.accentWash,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 14),
+        child: Row(
+          children: [
+            Icon(icon, size: 20, color: Nocturne.textSecondary),
+            const SizedBox(width: Nocturne.space4),
+            Text(label, style: PdflowType.body.copyWith(fontSize: 14)),
+          ],
+        ),
+      ),
+    ),
+  );
 }
 
 /// The document itself.
@@ -199,6 +395,12 @@ class _PageSurface extends StatelessWidget {
     required this.path,
     required this.controller,
     required this.readingTint,
+    required this.editorState,
+    required this.editorController,
+    required this.resolveFile,
+    required this.activeSignature,
+    required this.onEditText,
+    required this.onNeedSignature,
     required this.onReady,
     required this.onPageChanged,
   });
@@ -206,8 +408,27 @@ class _PageSurface extends StatelessWidget {
   final String path;
   final PdfViewerController controller;
   final bool readingTint;
+  final EditorState editorState;
+  final EditorController editorController;
+  final AnnotationFileResolver resolveFile;
+  final SignatureAsset? activeSignature;
+  final Future<String?> Function(String initial) onEditText;
+  final Future<void> Function(NormPoint at, int pageIndex) onNeedSignature;
   final ValueChanged<int> onReady;
   final ValueChanged<int> onPageChanged;
+
+  /// Tools that need the drag or the tap-to-move to land on the canvas. While
+  /// one is active the viewer's own panning is switched off so the [Listener]
+  /// in [PageAnnotationLayer] is the only thing reading single-finger input.
+  /// Two-finger zoom is untouched.
+  bool get _canvasOwnsDrag =>
+      editorState.mode.isEditing &&
+      const {
+        EditorTool.draw,
+        EditorTool.highlight,
+        EditorTool.shape,
+        EditorTool.select,
+      }.contains(editorState.tool);
 
   @override
   Widget build(BuildContext context) {
@@ -217,6 +438,7 @@ class _PageSurface extends StatelessWidget {
       params: PdfViewerParams(
         backgroundColor: Nocturne.bg,
         margin: 16,
+        panEnabled: !_canvasOwnsDrag,
         onViewerReady: (document, _) => onReady(document.pages.length),
         onPageChanged: (page) {
           if (page != null) onPageChanged(page);
@@ -229,6 +451,7 @@ class _PageSurface extends StatelessWidget {
           blurRadius: 18,
         ),
         pagePaintCallbacks: [_paintPageEdge],
+        pageOverlaysBuilder: _buildPageOverlays,
         loadingBannerBuilder: (context, bytesDownloaded, totalBytes) =>
             const _ViewerLoading(),
       ),
@@ -244,6 +467,44 @@ class _PageSurface extends StatelessWidget {
       ),
       child: viewer,
     );
+  }
+
+  /// Lays the editing canvas over each rendered page.
+  ///
+  /// The viewer shows the *original* file in source order, so a rendered page
+  /// number maps to a project page by matching source index — the identity map
+  /// until pages are reordered. A page that has been deleted from the project
+  /// gets no overlay; its annotations, if any, surface again only on export.
+  List<Widget> _buildPageOverlays(
+    BuildContext context,
+    Rect pageRect,
+    PdfPage page,
+  ) {
+    final sourceIndex = page.pageNumber - 1;
+    final pages = editorState.project.pages;
+    var projectIndex = -1;
+    for (var i = 0; i < pages.length; i++) {
+      if (pages[i].sourceIndex == sourceIndex) {
+        projectIndex = i;
+        break;
+      }
+    }
+    if (projectIndex == -1) return const [];
+
+    return [
+      PageAnnotationLayer(
+        pageIndex: projectIndex,
+        page: pages[projectIndex],
+        pageSize: pageRect.size,
+        pagePointSize: Size(page.width, page.height),
+        state: editorState,
+        controller: editorController,
+        resolveFile: resolveFile,
+        activeSignature: activeSignature,
+        onEditText: onEditText,
+        onNeedSignature: onNeedSignature,
+      ),
+    ];
   }
 
   /// Strokes the `sm` hairline around each rendered page, so a page reads as a
